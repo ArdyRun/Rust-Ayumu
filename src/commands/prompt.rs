@@ -3,6 +3,7 @@ use tracing::{error, info};
 
 use crate::features::custom_prompt;
 use crate::utils::config::colors;
+use crate::utils::formatters::truncate;
 use crate::{Context, Error};
 
 /// Action to perform on custom prompt
@@ -96,12 +97,7 @@ pub async fn prompt(
         }
         PromptAction::View => {
             if let Some(prompt) = custom_prompt::get_user_custom_prompt(user_id) {
-                let display_prompt = if prompt.len() > 1900 {
-                    format!("{}...", &prompt[..1900])
-                } else {
-                    prompt.clone()
-                };
-
+                let display_prompt = truncate(&prompt, 1900);
                 let embed = serenity::CreateEmbed::new()
                     .title("Your Custom Prompt")
                     .description(format!("```\n{}\n```", display_prompt))

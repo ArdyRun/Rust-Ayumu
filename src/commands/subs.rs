@@ -7,6 +7,7 @@ use tracing::{error, info};
 
 use crate::api::anilist::{search_media, MediaType};
 use crate::api::jimaku::{download_file, get_entry, get_files, search_anime};
+use crate::utils::formatters::truncate;
 use crate::{Context, Error};
 
 const MAX_FILE_SIZE: u64 = 8 * 1024 * 1024; // 8MB Discord limit
@@ -219,26 +220,19 @@ async fn autocomplete_anime<'a>(
         let http_client = &ctx.data().http_client;
 
         match search_anime(http_client, &api_key, partial).await {
-            Ok(results) => {
-                results
-                    .into_iter()
-                    .take(25)
-                    .map(|anime| {
-                        let display = if let Some(ref eng) = anime.english_name {
-                            format!("{} ({})", anime.name, eng)
-                        } else {
-                            anime.name.clone()
-                        };
-                        // Truncate to 100 chars for Discord limit
-                        let display = if display.len() > 100 {
-                            format!("{}...", &display[..97])
-                        } else {
-                            display
-                        };
-                        serenity::AutocompleteChoice::new(display, anime.id.to_string())
-                    })
-                    .collect()
-            }
+            Ok(results) => results
+                .into_iter()
+                .take(25)
+                .map(|anime| {
+                    let display = if let Some(ref eng) = anime.english_name {
+                        format!("{} ({})", anime.name, eng)
+                    } else {
+                        anime.name.clone()
+                    };
+                    let display = truncate(&display, 100);
+                    serenity::AutocompleteChoice::new(display, anime.id.to_string())
+                })
+                .collect(),
             Err(_) => vec![],
         }
     };

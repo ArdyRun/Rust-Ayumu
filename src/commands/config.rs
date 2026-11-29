@@ -197,7 +197,7 @@ pub async fn get(ctx: Context<'_>) -> Result<(), Error> {
 }
 
 /// Check if user has access (Owner OR Manage Guild)
-async fn check_access(ctx: Context<'_>) -> Result<bool, Error> {
+pub(crate) async fn check_access(ctx: Context<'_>) -> Result<bool, Error> {
     // 1. Check Owner
     if ctx.framework().options().owners.contains(&ctx.author().id) {
         return Ok(true);

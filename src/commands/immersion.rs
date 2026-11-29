@@ -3,11 +3,14 @@
 
 use chrono::Datelike;
 use poise::serenity_prelude as serenity;
+use scraper::{Html, Selector};
 use serde_json::json;
+use std::net::{IpAddr, SocketAddr};
 use tracing::{debug, error};
 
 use crate::api::{anilist, vndb, youtube};
 use crate::utils::config::{colors, get_effective_date, get_media_label, get_unit};
+use crate::utils::formatters::truncate;
 use crate::utils::points::calculate_points;
 use crate::utils::streak;
 use crate::{Context, Error};
@@ -198,30 +201,23 @@ pub async fn immersion(
         }
     }
 
-    // 1.5. Handle Reading/ReadingTime with URL (Article/News)
     if matches!(media_type, MediaType::Reading | MediaType::ReadingTime) {
         if let Some(ref url_str) = url {
-            // Validate URL
-            if url_str.starts_with("http://") || url_str.starts_with("https://") {
-                // Fetch title from webpage
-                match fetch_page_title(&data.http_client, url_str).await {
-                    Ok(Some(page_title)) => {
-                        raw_title = page_title;
-                        log_url = Some(url_str.clone());
-                        source = "web";
-                    }
-                    Ok(None) => {
-                        debug!("Could not extract title from URL");
-                        // Still set the URL even if title extraction failed
-                        log_url = Some(url_str.clone());
-                        source = "web";
-                    }
-                    Err(e) => {
-                        error!("Failed to fetch page title: {:?}", e);
-                        // Still set the URL even if fetch failed
-                        log_url = Some(url_str.clone());
-                        source = "web";
-                    }
+            match fetch_page_title(url_str).await {
+                Ok(Some(page_title)) => {
+                    raw_title = page_title;
+                    log_url = Some(url_str.clone());
+                    source = "web";
+                }
+                Ok(None) => {
+                    debug!("Could not extract title from URL");
+                    log_url = Some(url_str.clone());
+                    source = "web";
+                }
+                Err(e) => {
+                    error!("Failed to fetch page title: {:?}", e);
+                    log_url = Some(url_str.clone());
+                    source = "web";
                 }
             }
         }
@@ -362,94 +358,41 @@ pub async fn immersion(
         }
     });
 
-    // Save to Firebase
+    // Save the log and its aggregate in one Firestore transaction.
     let firebase = &data.firebase;
+    let transaction_id = firebase.begin_transaction().await?;
+    let user_doc = firebase
+        .get_document_in_transaction(&transaction_id, "users", &user_id)
+        .await?;
 
-    // 1. Add log to user's immersion_logs subcollection
-    match firebase
-        .add_to_subcollection("users", &user_id, "immersion_logs", &log_data)
-        .await
-    {
-        Ok(log_id) => {
-            debug!("Created immersion log: {}", log_id);
-        }
-        Err(e) => {
-            error!("Failed to save immersion log: {:?}", e);
-            ctx.say("Failed to save log. Please try again.").await?;
-            return Ok(());
-        }
-    }
-
-    // Get existing user data
-    let user_doc = firebase.get_document("users", &user_id).await?;
-
-    let (mut stats, existing_summary, _existing_timestamps) = if let Some(ref doc) = user_doc {
+    let (mut stats, existing_summary) = if let Some(doc) = user_doc.as_ref() {
         (
             doc.get("stats").cloned().unwrap_or(json!({})),
             doc.get("summary").cloned().unwrap_or(json!({})),
-            doc.get("timestamps").cloned().unwrap_or(json!({})),
         )
     } else {
-        (json!({}), json!({}), json!({}))
+        (json!({}), json!({}))
     };
+    let updated_total =
+        update_media_stats(&mut stats, media_type_str, final_amount, unit, label, &now);
 
-    // Get current stats for this media type
-    let current_total = stats
-        .get(media_type_str)
-        .and_then(|s| s.get("total"))
-        .and_then(|t| t.as_f64())
-        .unwrap_or(0.0);
-    let current_sessions = stats
-        .get(media_type_str)
-        .and_then(|s| s.get("sessions"))
-        .and_then(|t| t.as_i64())
-        .unwrap_or(0);
-    let best_streak = stats
-        .get(media_type_str)
-        .and_then(|s| s.get("bestStreak"))
-        .and_then(|t| t.as_i64())
-        .unwrap_or(0);
-    let current_streak = stats
-        .get(media_type_str)
-        .and_then(|s| s.get("currentStreak"))
-        .and_then(|t| t.as_i64())
-        .unwrap_or(0);
-
-    // Update stats for this media type (preserve existing fields)
-    stats[media_type_str] = json!({
-        "total": current_total + amount,
-        "sessions": current_sessions + 1,
-        "lastActivity": now.to_rfc3339(),
-        "bestStreak": best_streak,
-        "currentStreak": current_streak,
-        "unit": unit,
-        "label": label
-    });
-
-    // Calculate total sessions across all media types
     let total_sessions: i64 = stats
         .as_object()
         .map(|obj| {
             obj.values()
-                .filter_map(|s| s.get("sessions").and_then(|v| v.as_i64()))
+                .filter_map(|value| value.get("sessions").and_then(|value| value.as_i64()))
                 .sum()
         })
         .unwrap_or(0);
-
-    // Get active types
     let active_types: Vec<String> = stats
         .as_object()
         .map(|obj| obj.keys().cloned().collect())
         .unwrap_or_default();
-
-    // Get join date (preserve existing or set new)
     let join_date = existing_summary
         .get("joinDate")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
         .unwrap_or_else(|| now.to_rfc3339());
-
-    // Build user update matching Node.js structure
     let user_update = json!({
         "profile": {
             "id": user_id,
@@ -471,13 +414,31 @@ pub async fn immersion(
         }
     });
 
-    if let Err(e) = firebase.set_document("users", &user_id, &user_update).await {
-        error!("Failed to update user stats: {:?}", e);
-        // Don't return error - log was saved successfully
+    let log_id = format!("{:032x}", rand::random::<u128>());
+    let user_write = if user_doc.is_some() {
+        crate::api::firebase::TransactionWrite::Update {
+            document_path: format!("users/{user_id}"),
+            fields: user_update,
+        }
+    } else {
+        crate::api::firebase::TransactionWrite::Create {
+            document_path: format!("users/{user_id}"),
+            fields: user_update,
+        }
+    };
+    let writes = vec![
+        crate::api::firebase::TransactionWrite::Create {
+            document_path: format!("users/{user_id}/immersion_logs/{log_id}"),
+            fields: log_data,
+        },
+        user_write,
+    ];
+    if let Err(e) = firebase.commit_transaction(&transaction_id, writes).await {
+        error!("Failed to save immersion log and stats: {:?}", e);
+        ctx.say("Failed to save log. Please try again.").await?;
+        return Ok(());
     }
-
-    // Calculate new totals for display
-    let updated_total = current_total + amount;
+    debug!("Created immersion log: {}", log_id);
 
     // Calculate streak from immersion_logs
     // We fetch logs, validte timestamps, and repair history to JST if needed
@@ -574,15 +535,18 @@ pub async fn immersion(
     }
 
     // Add comment if provided (Discord limit: 1024 characters for field value)
-    let embed = if let Some(ref c) = comment {
-        const MAX_COMMENT_LENGTH: usize = 1000; // Leave room for truncation message
-        let comment_text = if c.len() > MAX_COMMENT_LENGTH {
+    let embed = if let Some(ref comment) = comment {
+        const MAX_COMMENT_LENGTH: usize = 1000;
+        const TRUNCATION_SUFFIX: &str = "... (dipotong, terlalu panjang)";
+        let comment_text = if comment.chars().count() > MAX_COMMENT_LENGTH {
+            let prefix_length = MAX_COMMENT_LENGTH - TRUNCATION_SUFFIX.chars().count();
             format!(
-                "{}... (dipotong, terlalu panjang)",
-                &c[0..MAX_COMMENT_LENGTH]
+                "{}{}",
+                comment.chars().take(prefix_length).collect::<String>(),
+                TRUNCATION_SUFFIX
             )
         } else {
-            c.clone()
+            comment.clone()
         };
         embed.field("Comment", comment_text, false)
     } else {
@@ -592,6 +556,47 @@ pub async fn immersion(
     ctx.send(poise::CreateReply::default().embed(embed)).await?;
 
     Ok(())
+}
+fn update_media_stats(
+    stats: &mut serde_json::Value,
+    media_type: &str,
+    amount: f64,
+    unit: &str,
+    label: &str,
+    now: &chrono::DateTime<chrono::Utc>,
+) -> f64 {
+    let current_total = stats
+        .get(media_type)
+        .and_then(|value| value.get("total"))
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.0);
+    let current_sessions = stats
+        .get(media_type)
+        .and_then(|value| value.get("sessions"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let best_streak = stats
+        .get(media_type)
+        .and_then(|value| value.get("bestStreak"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let current_streak = stats
+        .get(media_type)
+        .and_then(|value| value.get("currentStreak"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+
+    stats[media_type] = json!({
+        "total": current_total + amount,
+        "sessions": current_sessions + 1,
+        "lastActivity": now.to_rfc3339(),
+        "bestStreak": best_streak,
+        "currentStreak": current_streak,
+        "unit": unit,
+        "label": label
+    });
+
+    current_total + amount
 }
 
 /// Format amount for display (remove unnecessary decimal places)
@@ -643,17 +648,14 @@ async fn autocomplete_title(ctx: Context<'_>, partial: &str) -> impl Iterator<It
                             // Format: "Title (Year)|ID"
                             let mut entry = format!("{} ({})|{}", vn.title, released, vn.id);
 
-                            // Truncate if too long (Discord limit 100)
-                            if entry.len() > 100 {
-                                let id_len = vn.id.len() + 1; // +1 for pipe
-                                let avail = 100 - id_len;
-                                if avail > 0 {
-                                    entry = format!(
-                                        "{}|{}",
-                                        &vn.title[0..avail.min(vn.title.len())],
-                                        vn.id
-                                    );
-                                }
+                            // Truncate if too long (Discord limit 100 characters)
+                            if entry.chars().count() > 100 {
+                                let available = 100usize.saturating_sub(vn.id.chars().count() + 1);
+                                entry = if available == 0 {
+                                    truncate(&entry, 100)
+                                } else {
+                                    format!("{}|{}", truncate(&vn.title, available), vn.id)
+                                };
                             }
 
                             results.push(entry);
@@ -671,16 +673,14 @@ async fn autocomplete_title(ctx: Context<'_>, partial: &str) -> impl Iterator<It
                     if let Ok(medias) = anilist::search_media(http, partial, al_type, 10).await {
                         for media in medias {
                             let mut entry = format!("{}|{}", media.title, media.id);
-                            if entry.len() > 100 {
-                                let id_len = media.id.to_string().len() + 1;
-                                let avail = 100 - id_len;
-                                if avail > 0 {
-                                    entry = format!(
-                                        "{}|{}",
-                                        &media.title[0..avail.min(media.title.len())],
-                                        media.id
-                                    );
-                                }
+                            if entry.chars().count() > 100 {
+                                let id = media.id.to_string();
+                                let available = 100usize.saturating_sub(id.chars().count() + 1);
+                                entry = if available == 0 {
+                                    truncate(&entry, 100)
+                                } else {
+                                    format!("{}|{}", truncate(&media.title, available), id)
+                                };
                             }
                             results.push(entry);
                         }
@@ -701,55 +701,185 @@ async fn autocomplete_title(ctx: Context<'_>, partial: &str) -> impl Iterator<It
     results.into_iter()
 }
 
-/// Helper function to fetch page title from URL
-async fn fetch_page_title(
-    client: &reqwest::Client,
-    url: &str,
-) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
-    // Fetch the webpage
-    let response = client
-        .get(url)
+const MAX_WEB_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+fn parse_web_url(input: &str) -> anyhow::Result<(reqwest::Url, String, u16)> {
+    let url = reqwest::Url::parse(input)?;
+    let default_port = match url.scheme() {
+        "http" => 80,
+        "https" => 443,
+        _ => anyhow::bail!("Only HTTP and HTTPS URLs are supported"),
+    };
+
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some_and(|port| port != default_port)
+    {
+        anyhow::bail!("URL credentials and custom ports are not supported");
+    }
+
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("URL has no host"))?
+        .to_string();
+    Ok((url, host, default_port))
+}
+
+fn is_public_ip(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            let [first, second, third, _] = address.octets();
+            !address.is_private()
+                && !address.is_loopback()
+                && !address.is_link_local()
+                && !address.is_broadcast()
+                && !address.is_multicast()
+                && !address.is_unspecified()
+                && first != 0
+                && first < 224
+                && !(first == 100 && (64..=127).contains(&second))
+                && !(first == 192
+                    && ((second == 0 && (third == 0 || third == 2))
+                        || (second == 88 && third == 99)))
+                && !(first == 198
+                    && ((18..=19).contains(&second) || (second == 51 && third == 100)))
+                && !(first == 203 && second == 0 && third == 113)
+        }
+        IpAddr::V6(address) => {
+            if let Some(ipv4) = address.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(ipv4));
+            }
+
+            let [first, second, ..] = address.segments();
+            (first & 0xe000) == 0x2000
+                && !address.is_loopback()
+                && !address.is_unspecified()
+                && !address.is_multicast()
+                && !address.is_unique_local()
+                && !address.is_unicast_link_local()
+                && !(first == 0x2001 && second <= 0x01ff)
+                && !(first == 0x2001 && second == 0x0db8)
+                && first != 0x2002
+                && !(first == 0x3fff && (second & 0xfff0) == 0)
+        }
+    }
+}
+
+async fn fetch_page_title(url: &str) -> anyhow::Result<Option<String>> {
+    let (url, host, port) = parse_web_url(url)?;
+    let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+        .await?
+        .collect();
+
+    if addresses.is_empty() || addresses.iter().any(|address| !is_public_ip(address.ip())) {
+        anyhow::bail!("URL host must resolve only to public IP addresses");
+    }
+
+    let mut client_builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await?;
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy();
+    if host.parse::<IpAddr>().is_err() {
+        client_builder = client_builder.resolve(&host, addresses[0]);
+    }
+    let client = client_builder.build()?;
+    let mut response = client.get(url).send().await?;
 
     if !response.status().is_success() {
         return Ok(None);
     }
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_WEB_RESPONSE_BYTES as u64)
+    {
+        anyhow::bail!("Web page is too large");
+    }
 
-    let html = response.text().await?;
-
-    // Simple regex to extract <title> tag content
-    if let Some(start) = html.find("<title>") {
-        if let Some(end) = html[start..].find("</title>") {
-            let title_start = start + 7; // Length of "<title>"
-            let title_end = start + end;
-            let title = html[title_start..title_end].trim();
-
-            // Decode HTML entities if needed (basic decoding)
-            let decoded = html_escape::decode_html_entities(title).to_string();
-
-            return Ok(Some(decoded));
+    let mut html = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if html.len().saturating_add(chunk.len()) > MAX_WEB_RESPONSE_BYTES {
+            anyhow::bail!("Web page is too large");
         }
+        html.extend_from_slice(&chunk);
     }
 
-    // Fallback: try og:title meta tag
-    if let Some(og_title) = extract_meta_property(&html, "og:title") {
-        return Ok(Some(og_title));
+    let html = String::from_utf8_lossy(&html);
+    let document = Html::parse_document(&html);
+    let title_selector = Selector::parse("title").expect("static title selector");
+    let title = document
+        .select(&title_selector)
+        .next()
+        .map(|element| element.text().collect::<String>().trim().to_string())
+        .filter(|title| !title.is_empty());
+    if title.is_some() {
+        return Ok(title);
     }
 
-    Ok(None)
+    let meta_selector =
+        Selector::parse(r#"meta[property="og:title"]"#).expect("static Open Graph selector");
+    Ok(document
+        .select(&meta_selector)
+        .next()
+        .and_then(|element| element.value().attr("content"))
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(str::to_string))
 }
 
-/// Helper to extract meta property content
-fn extract_meta_property(html: &str, property: &str) -> Option<String> {
-    let pattern = format!(r#"<meta property="{}" content=""#, property);
-    if let Some(start) = html.find(&pattern) {
-        let content_start = start + pattern.len();
-        if let Some(end) = html[content_start..].find('"') {
-            let content = &html[content_start..content_start + end];
-            return Some(html_escape::decode_html_entities(content).to_string());
+#[cfg(test)]
+mod web_url_tests {
+    use super::{is_public_ip, parse_web_url, update_media_stats};
+    use serde_json::json;
+    use std::net::IpAddr;
+
+    #[test]
+    fn rejects_non_public_ip_ranges() {
+        for address in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "100.64.0.1",
+            "169.254.1.1",
+            "192.0.2.1",
+            "198.18.0.1",
+            "203.0.113.1",
+            "::1",
+            "fc00::1",
+            "2001:db8::1",
+        ] {
+            let ip = address.parse::<IpAddr>().unwrap();
+            assert!(!is_public_ip(ip), "unexpectedly accepted {address}");
         }
     }
-    None
+
+    #[test]
+    fn accepts_global_ip_ranges() {
+        for address in ["8.8.8.8", "2606:4700:4700::1111"] {
+            let ip = address.parse::<IpAddr>().unwrap();
+            assert!(is_public_ip(ip), "unexpectedly rejected {address}");
+        }
+    }
+
+    #[test]
+    fn only_accepts_http_urls_without_credentials_or_custom_ports() {
+        assert!(parse_web_url("https://example.com/article").is_ok());
+        assert!(parse_web_url("file:///etc/passwd").is_err());
+        assert!(parse_web_url("https://user@example.com/").is_err());
+        assert!(parse_web_url("https://example.com:8443/").is_err());
+    }
+    #[test]
+    fn updating_one_media_keeps_other_media_stats() {
+        let mut stats = json!({
+            "anime": { "total": 1.0, "sessions": 1 },
+            "manga": { "total": 4.0, "sessions": 2 }
+        });
+        let now = chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).unwrap();
+
+        let total = update_media_stats(&mut stats, "anime", 2.0, "episodes", "Anime", &now);
+
+        assert_eq!(total, 3.0);
+        assert_eq!(stats["anime"]["total"].as_f64(), Some(3.0));
+        assert_eq!(stats["anime"]["sessions"].as_i64(), Some(2));
+        assert_eq!(stats["manga"]["total"].as_f64(), Some(4.0));
+        assert_eq!(stats["manga"]["sessions"].as_i64(), Some(2));
+    }
 }

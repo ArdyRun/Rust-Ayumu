@@ -16,36 +16,35 @@ pub struct VideoInfo {
 
 /// Extract video ID from YouTube URL or direct ID
 pub fn extract_video_id(input: &str) -> Option<String> {
-    // Direct video ID (11 characters)
-    if input.len() == 11
-        && input
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
-    {
+    if input.len() == 11 && is_valid_video_id(input) {
         return Some(input.to_string());
     }
 
-    // youtube.com/watch?v=xxx
     if input.contains("youtube.com/watch") {
         if let Some(v_param) = input.split("v=").nth(1) {
-            let id = v_param.split('&').next().unwrap_or(v_param);
-            if id.len() >= 11 {
-                return Some(id[..11].to_string());
-            }
+            return video_id_prefix(v_param.split('&').next().unwrap_or(v_param));
         }
     }
 
-    // youtu.be/xxx
     if input.contains("youtu.be/") {
         if let Some(path) = input.split("youtu.be/").nth(1) {
-            let id = path.split(['?', '&', '/'].as_ref()).next().unwrap_or(path);
-            if id.len() >= 11 {
-                return Some(id[..11].to_string());
-            }
+            return video_id_prefix(path.split(['?', '&', '/'].as_ref()).next().unwrap_or(path));
         }
     }
 
     None
+}
+
+fn video_id_prefix(input: &str) -> Option<String> {
+    let id = input.get(..11)?;
+    is_valid_video_id(id).then(|| id.to_string())
+}
+
+fn is_valid_video_id(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
 /// Normalize YouTube URL to standard format
@@ -166,6 +165,10 @@ mod tests {
             extract_video_id("https://youtu.be/dQw4w9WgXcQ"),
             Some("dQw4w9WgXcQ".to_string())
         );
+    }
+    #[test]
+    fn reject_non_ascii_video_ids_without_panicking() {
+        assert_eq!(extract_video_id("https://youtu.be/ああああ"), None);
     }
 
     #[test]

@@ -1,7 +1,8 @@
 use once_cell::sync::Lazy;
 use poise::serenity_prelude as serenity;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::io::Write;
+use std::sync::{Arc, Mutex};
 use tracing::{error, info, warn};
 
 use crate::{Data, Error};
@@ -50,6 +51,7 @@ struct StoredQuizSession {
 }
 
 const SESSION_STORE_PATH: &str = "data/role_rank_sessions.json";
+static SESSION_STORE_LOCK: Mutex<()> = Mutex::new(());
 
 impl From<&QuizSession> for StoredQuizSession {
     fn from(session: &QuizSession) -> Self {
@@ -97,19 +99,61 @@ impl TryFrom<StoredQuizSession> for QuizSession {
 fn persist_role_rank_sessions(
     sessions: &DashMap<serenity::UserId, QuizSession>,
 ) -> Result<(), anyhow::Error> {
+    let _guard = SESSION_STORE_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Role-rank session store lock poisoned"))?;
     let stored: Vec<StoredQuizSession> = sessions
         .iter()
         .map(|entry| StoredQuizSession::from(entry.value()))
         .collect();
-
     let path = std::path::Path::new(SESSION_STORE_PATH);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    write_sessions_atomically(path, &serde_json::to_string_pretty(&stored)?)
+}
+fn write_sessions_atomically(path: &std::path::Path, contents: &str) -> Result<(), anyhow::Error> {
+    let temporary_path = path.with_extension("json.tmp");
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temporary_path)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary_path, path)?;
+        Ok(())
+    })();
 
-    let json = serde_json::to_string_pretty(&stored)?;
-    std::fs::write(path, json)?;
-    Ok(())
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary_path);
+    }
+    result
+}
+
+#[cfg(test)]
+mod session_store_tests {
+    use super::write_sessions_atomically;
+
+    #[test]
+    fn replacing_session_state_keeps_a_complete_file() {
+        let path = std::env::temp_dir().join(format!(
+            "ayumi-role-rank-sessions-{}.json",
+            std::process::id()
+        ));
+        let temporary_path = path.with_extension("json.tmp");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&temporary_path);
+
+        write_sessions_atomically(&path, "old state").unwrap();
+        write_sessions_atomically(&path, "new state").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new state");
+        assert!(!temporary_path.exists());
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 fn persist_or_log(sessions: &DashMap<serenity::UserId, QuizSession>) {
@@ -517,18 +561,12 @@ pub async fn handle_interaction(
         },
     ];
 
-    // Get configured category ID or error
-    let category_id = {
-        if let Some(config) = data.guild_configs.get(&guild_id.to_string()) {
-            config
-                .quiz_category_id
-                .as_ref()
-                .and_then(|id| id.parse::<u64>().ok())
-                .map(serenity::ChannelId::new)
-        } else {
-            None
-        }
-    };
+    let guild_id_str = guild_id.to_string();
+    let category_id = crate::utils::config::get_guild_config(data, &guild_id_str)
+        .await
+        .and_then(|config| config.quiz_category_id)
+        .and_then(|id| id.parse::<u64>().ok())
+        .map(serenity::ChannelId::new);
 
     let category_id = match category_id {
         Some(id) => id,

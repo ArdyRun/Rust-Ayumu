@@ -1,33 +1,18 @@
 // Points calculation system
 // Ported from utils/points.js
 
-use std::collections::HashMap;
-
-/// Points multipliers for each media type
-/// These values determine how much 1 unit of activity is worth in points
-pub fn points_multipliers() -> HashMap<&'static str, f64> {
-    HashMap::from([
-        ("visual_novel", 0.0028571428571429), // ~350 chars = 1 point
-        ("manga", 0.25),                      // 4 pages = 1 point
-        ("anime", 13.0),                      // 1 episode = 13 points
-        ("book", 1.0),                        // 1 page = 1 point
-        ("reading_time", 0.67),               // ~1.5 min = 1 point
-        ("listening", 0.67),                  // ~1.5 min = 1 point
-        ("reading", 0.0028571428571429),      // ~350 chars = 1 point
-    ])
-}
-
 /// Calculate points for a given media type and amount
 pub fn calculate_points(media_type: &str, amount: f64) -> i64 {
-    let multiplier = points_multipliers().get(media_type).copied().unwrap_or(1.0);
+    let multiplier = match media_type {
+        "visual_novel" | "reading" => 0.0028571428571429,
+        "manga" => 0.25,
+        "anime" => 13.0,
+        "book" => 1.0,
+        "reading_time" | "listening" => 0.67,
+        _ => 1.0,
+    };
 
     (amount * multiplier).round() as i64
-}
-
-/// Get the multiplier for a media type
-#[allow(dead_code)]
-pub fn get_multiplier(media_type: &str) -> f64 {
-    points_multipliers().get(media_type).copied().unwrap_or(1.0)
 }
 
 #[cfg(test)]

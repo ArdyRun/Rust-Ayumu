@@ -251,6 +251,7 @@ pub fn recommend_novels(count: usize) -> String {
 }
 
 /// Smart novel search — uses Anna's Archive first, then local DB
+#[allow(dead_code)] // chat no longer auto-routes here; kept for later use
 pub async fn smart_novel_search(data: &Data, query: &str) -> String {
     // Detect JLPT level or genre
     let level = detect_jlpt_level(query);

@@ -48,11 +48,17 @@ pub fn format_points_short(points: i64) -> String {
 /// Truncate string to max length with ellipsis
 #[allow(dead_code)]
 pub fn truncate(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        format!("{}...", &s[..max_len.saturating_sub(3)])
+    let char_count = s.chars().count();
+    if char_count <= max_len {
+        return s.to_string();
     }
+    if max_len < 3 {
+        return s.chars().take(max_len).collect();
+    }
+
+    let mut result: String = s.chars().take(max_len - 3).collect();
+    result.push_str("...");
+    result
 }
 
 /// Format relative time (e.g., "2 hours ago")
@@ -101,5 +107,10 @@ mod tests {
     fn test_truncate() {
         assert_eq!(truncate("hello", 10), "hello");
         assert_eq!(truncate("hello world", 8), "hello...");
+    }
+    #[test]
+    fn truncate_preserves_unicode_boundaries() {
+        assert_eq!(truncate("あいうえお", 4), "あ...");
+        assert_eq!(truncate("あいう", 2), "あい");
     }
 }

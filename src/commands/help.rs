@@ -46,6 +46,12 @@ pub async fn help(ctx: Context<'_>) -> Result<(), Error> {
             false,
         )
         .field(
+            "Sticky Messages",
+            "`/sticky set delay:<seconds> channel:<channel>` - Set sticky message delay\n\
+            `/sticky get` - View sticky message settings",
+            false,
+        )
+        .field(
             "Points System",
             "• Anime: 13 pts/episode\n\
             • Manga: 0.25 pts/page\n\

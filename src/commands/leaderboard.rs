@@ -1,12 +1,15 @@
 // Leaderboard command - view community rankings
 // Ported from commands/leaderboard.js
 
+use crate::api::firebase::QueryFilter;
 use crate::utils::config::colors;
 use crate::utils::points::calculate_points;
 use crate::{Context, Error};
 use chrono::{DateTime, Datelike, Duration, NaiveDate};
+use futures::StreamExt;
 use poise::serenity_prelude as serenity;
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::collections::HashMap;
 use tracing::error;
 
 /// Time period for leaderboard
@@ -145,38 +148,44 @@ pub async fn leaderboard(
         return Ok(());
     }
 
-    let mut leaderboard: Vec<LeaderboardEntry> = Vec::new();
+    let is_all_time = matches!(timestamp, TimePeriod::AllTime);
+    let mut leaderboard: Vec<LeaderboardEntry> = futures::stream::iter(users)
+        .map(|user_doc| {
+            let period_filter = &period_filter;
+            async move {
+                let user_id = user_doc.get("_id")?.as_str()?;
+                if user_id.is_empty() {
+                    return None;
+                }
 
-    for user_doc in users {
-        let user_id = user_doc.get("_id").and_then(|v| v.as_str()).unwrap_or("");
-        if user_id.is_empty() {
-            continue;
-        }
+                let profile = user_doc.get("profile");
+                let display_name = profile
+                    .and_then(|profile| profile.get("displayName"))
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        profile
+                            .and_then(|profile| profile.get("username"))
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or("Unknown")
+                    .to_string();
 
-        let profile = user_doc.get("profile");
-        let display_name = profile
-            .and_then(|p| p.get("displayName"))
-            .and_then(|v| v.as_str())
-            .or_else(|| {
-                profile
-                    .and_then(|p| p.get("username"))
-                    .and_then(|v| v.as_str())
-            })
-            .unwrap_or("Unknown");
+                let total_points = if is_all_time {
+                    calculate_all_time_points(&user_doc, media_type_filter)
+                } else {
+                    calculate_interval_points(data, user_id, period_filter, media_type_filter).await
+                };
 
-        let total_points = if matches!(timestamp, TimePeriod::AllTime) {
-            calculate_all_time_points(&user_doc, media_type_filter)
-        } else {
-            calculate_interval_points(data, user_id, &period_filter, media_type_filter).await
-        };
-
-        if total_points > 0.0 {
-            leaderboard.push(LeaderboardEntry {
-                display_name: display_name.to_string(),
-                points: total_points,
-            });
-        }
-    }
+                (total_points > 0.0).then_some(LeaderboardEntry {
+                    display_name,
+                    points: total_points,
+                })
+            }
+        })
+        .buffer_unordered(10)
+        .filter_map(|entry| async move { entry })
+        .collect()
+        .await;
 
     leaderboard.sort_by(|a, b| {
         b.points
@@ -251,25 +260,86 @@ async fn calculate_interval_points(
     period_filter: &PeriodFilter,
     media_type_filter: Option<&str>,
 ) -> f64 {
-    let logs = match data
-        .firebase
-        .query_subcollection("users", user_id, "immersion_logs")
-        .await
-    {
-        Ok(logs) => logs,
-        Err(e) => {
-            error!(
-                "Failed to fetch immersion logs for user {}: {:?}",
-                user_id, e
-            );
-            return 0.0;
-        }
+    let Some((start_date, end_date)) = period_filter.date_bounds() else {
+        return 0.0;
     };
 
-    let mut total_points = 0.0;
+    let start_date_value = start_date.format("%Y-%m-%d").to_string();
+    let end_date_value = end_date.format("%Y-%m-%d").to_string();
+    let start_created = start_date.and_hms_opt(0, 0, 0).unwrap().and_utc() - Duration::hours(7);
+    let end_created = end_date
+        .checked_add_signed(Duration::days(1))
+        .and_then(|date| date.and_hms_opt(0, 0, 0))
+        .map(|date| date.and_utc() - Duration::hours(7));
+    let legacy_start = start_date
+        .checked_sub_signed(Duration::days(1))
+        .unwrap_or(start_date)
+        .format("%Y-%m-%dT00:00:00")
+        .to_string();
+    let legacy_end = end_date
+        .checked_add_signed(Duration::days(2))
+        .map(|date| date.format("%Y-%m-%dT00:00:00").to_string());
 
-    for log in logs {
-        if !period_filter.matches_log(&log) {
+    let date_filters = vec![
+        QueryFilter {
+            field: "timestamps.date".to_string(),
+            op: "GREATER_THAN_OR_EQUAL".to_string(),
+            value: json!({ "stringValue": start_date_value }),
+        },
+        QueryFilter {
+            field: "timestamps.date".to_string(),
+            op: "LESS_THAN_OR_EQUAL".to_string(),
+            value: json!({ "stringValue": end_date_value }),
+        },
+    ];
+    let mut timestamp_filters = vec![QueryFilter::timestamp_gte(
+        "timestamps.created",
+        start_created.to_rfc3339(),
+    )];
+    if let Some(end_created) = end_created {
+        timestamp_filters.push(QueryFilter {
+            field: "timestamps.created".to_string(),
+            op: "LESS_THAN".to_string(),
+            value: json!({ "timestampValue": end_created.to_rfc3339() }),
+        });
+    }
+    let mut string_timestamp_filters = vec![QueryFilter {
+        field: "timestamps.created".to_string(),
+        op: "GREATER_THAN_OR_EQUAL".to_string(),
+        value: json!({ "stringValue": legacy_start }),
+    }];
+    if let Some(legacy_end) = legacy_end {
+        string_timestamp_filters.push(QueryFilter {
+            field: "timestamps.created".to_string(),
+            op: "LESS_THAN".to_string(),
+            value: json!({ "stringValue": legacy_end }),
+        });
+    }
+
+    let mut logs = HashMap::new();
+    for filters in [date_filters, timestamp_filters, string_timestamp_filters] {
+        let page = match data
+            .firebase
+            .run_query("users", user_id, "immersion_logs", filters, None, 0, None)
+            .await
+        {
+            Ok(page) => page,
+            Err(e) => {
+                error!(
+                    "Failed to fetch filtered immersion logs for user {}: {:?}",
+                    user_id, e
+                );
+                return 0.0;
+            }
+        };
+        for (id, log) in page {
+            logs.entry(id).or_insert(log);
+        }
+    }
+
+    let mut total_points = 0.0;
+    for log in logs.values() {
+        if !period_filter.matches_log(log) {
             continue;
         }
 
@@ -277,21 +347,17 @@ async fn calculate_interval_points(
             Some(activity) if activity.is_object() => activity,
             _ => continue,
         };
-
-        let log_media_type = match activity.get("type").and_then(|v| v.as_str()) {
+        let log_media_type = match activity.get("type").and_then(Value::as_str) {
             Some(media_type) => media_type,
             None => continue,
         };
-
-        if let Some(filter) = media_type_filter {
-            if log_media_type != filter {
-                continue;
-            }
+        if media_type_filter.is_some_and(|filter| log_media_type != filter) {
+            continue;
         }
 
         let amount = activity
             .get("amount")
-            .and_then(|v| v.as_f64())
+            .and_then(Value::as_f64)
             .unwrap_or(0.0);
         if amount > 0.0 {
             total_points += calculate_points(log_media_type, amount) as f64;
@@ -388,6 +454,30 @@ impl PeriodFilter {
         }
     }
 
+    fn date_bounds(&self) -> Option<(NaiveDate, NaiveDate)> {
+        match self.period {
+            TimePeriod::Weekly => Some((self.start?, self.end?)),
+            TimePeriod::Monthly => {
+                let (year, month) = self.month?;
+                let start = NaiveDate::from_ymd_opt(year, month, 1)?;
+                let end = if month == 12 {
+                    NaiveDate::from_ymd_opt(year, 12, 31)?
+                } else {
+                    NaiveDate::from_ymd_opt(year, month + 1, 1)? - Duration::days(1)
+                };
+                Some((start, end))
+            }
+            TimePeriod::Yearly => {
+                let year = self.year?;
+                Some((
+                    NaiveDate::from_ymd_opt(year, 1, 1)?,
+                    NaiveDate::from_ymd_opt(year, 12, 31)?,
+                ))
+            }
+            TimePeriod::AllTime => None,
+        }
+    }
+
     fn title(&self) -> String {
         match self.period {
             TimePeriod::Weekly => {
@@ -449,4 +539,39 @@ impl PeriodFilter {
 struct LeaderboardEntry {
     display_name: String,
     points: f64,
+}
+#[cfg(test)]
+mod tests {
+    use super::{MonthChoice, PeriodFilter, TimePeriod};
+    use chrono::NaiveDate;
+
+    #[test]
+    fn weekly_range_covers_seven_effective_dates() {
+        let effective_date = NaiveDate::from_ymd_opt(2025, 3, 15).unwrap();
+        let period = PeriodFilter::new(TimePeriod::Weekly, None, None, effective_date);
+
+        assert_eq!(
+            period.date_bounds(),
+            Some((NaiveDate::from_ymd_opt(2025, 3, 9).unwrap(), effective_date))
+        );
+    }
+
+    #[test]
+    fn monthly_range_includes_leap_day() {
+        let effective_date = NaiveDate::from_ymd_opt(2025, 3, 15).unwrap();
+        let period = PeriodFilter::new(
+            TimePeriod::Monthly,
+            Some(MonthChoice::February),
+            Some(2024),
+            effective_date,
+        );
+
+        assert_eq!(
+            period.date_bounds(),
+            Some((
+                NaiveDate::from_ymd_opt(2024, 2, 1).unwrap(),
+                NaiveDate::from_ymd_opt(2024, 2, 29).unwrap()
+            ))
+        );
+    }
 }

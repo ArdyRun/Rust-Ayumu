@@ -71,6 +71,11 @@ impl QueryFilter {
 /// Write operation for transactions
 #[derive(Debug, Clone)]
 pub enum TransactionWrite {
+    /// Create a document only when its path does not already exist.
+    Create {
+        document_path: String,
+        fields: Value,
+    },
     /// Delete a document by path (e.g., "users/123/immersion_logs/abc")
     Delete { document_path: String },
     /// Update specific fields in a document
@@ -341,12 +346,18 @@ impl FirebaseClient {
         let mut page_token: Option<String> = None;
 
         loop {
-            let mut url = format!("{}?pageSize=300", base_url);
-            if let Some(ref t) = page_token {
-                url.push_str(&format!("&pageToken={}", t));
+            let mut params = vec![("pageSize", "300".to_string())];
+            if let Some(token) = &page_token {
+                params.push(("pageToken", token.clone()));
             }
 
-            let response = self.client.get(&url).bearer_auth(&token).send().await?;
+            let response = self
+                .client
+                .get(&base_url)
+                .query(&params)
+                .bearer_auth(&token)
+                .send()
+                .await?;
 
             if !response.status().is_success() {
                 let status = response.status();
@@ -370,15 +381,12 @@ impl FirebaseClient {
                 }
             }
 
-            // Check for next page
-            match result.get("nextPageToken") {
-                Some(t) => {
-                    if let Some(t_str) = t.as_str() {
-                        page_token = Some(t_str.to_string());
-                    } else {
-                        break;
-                    }
-                }
+            match result
+                .get("nextPageToken")
+                .and_then(Value::as_str)
+                .filter(|token| !token.is_empty())
+            {
+                Some(token) => page_token = Some(token.to_string()),
                 None => break,
             }
         }
@@ -403,40 +411,44 @@ impl FirebaseClient {
         Ok(())
     }
 
-    /// Get all users collection
+    /// Get all user documents, following Firestore page tokens.
     pub async fn get_all_users(&self) -> Result<Vec<Value>> {
         let token = self.get_access_token().await?;
         let url = format!("{}/users", self.base_url());
+        let mut all_docs = Vec::new();
+        let mut page_token: Option<String> = None;
 
-        let response = self.client.get(&url).bearer_auth(&token).send().await?;
+        loop {
+            let mut params = vec![("pageSize", "300".to_string())];
+            if let Some(token) = &page_token {
+                params.push(("pageToken", token.clone()));
+            }
 
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await?;
-            debug!("Firebase error: {}", body);
-            return Err(anyhow!("Firebase error: {}", status));
+            let response = self
+                .client
+                .get(&url)
+                .bearer_auth(&token)
+                .query(&params)
+                .send()
+                .await?;
+
+            if !response.status().is_success() {
+                let status = response.status();
+                let body = response.text().await?;
+                debug!("Firebase error: {}", body);
+                return Err(anyhow!("Firebase error: {}", status));
+            }
+
+            let result: Value = response.json().await?;
+            let (page_documents, next_page_token) = users_from_page(&result);
+            all_docs.extend(page_documents);
+
+            match next_page_token {
+                Some(next_page_token) => page_token = Some(next_page_token),
+                None => break,
+            }
         }
-
-        let result: Value = response.json().await?;
-        let docs = result["documents"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .map(|doc| {
-                        let mut parsed = from_firestore_document(doc);
-                        // Extract user ID from document name
-                        if let Some(name) = doc["name"].as_str() {
-                            if let Some(id) = name.split('/').last() {
-                                parsed["_id"] = json!(id);
-                            }
-                        }
-                        parsed
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        Ok(docs)
+        Ok(all_docs)
     }
 
     // ============ Structured Queries ============
@@ -471,11 +483,11 @@ impl FirebaseClient {
         );
         let url = format!("https://firestore.googleapis.com/v1/{}:runQuery", parent);
 
-        // Build structuredQuery
-        let mut query = json!({
-            "from": [{ "collectionId": subcollection }],
-            "limit": limit
-        });
+        // A zero limit means return all documents matching the bounded filters.
+        let mut query = json!({ "from": [{ "collectionId": subcollection }] });
+        if limit > 0 {
+            query["limit"] = json!(limit);
+        }
 
         // Add filters
         if !filters.is_empty() {
@@ -602,37 +614,7 @@ impl FirebaseClient {
 
         let write_objects: Vec<Value> = writes
             .into_iter()
-            .map(|w| match w {
-                TransactionWrite::Delete { document_path } => {
-                    let full_path = format!(
-                        "projects/{}/databases/(default)/documents/{}",
-                        self.service_account.project_id, document_path
-                    );
-                    json!({ "delete": full_path })
-                }
-                TransactionWrite::Update {
-                    document_path,
-                    fields,
-                } => {
-                    let full_path = format!(
-                        "projects/{}/databases/(default)/documents/{}",
-                        self.service_account.project_id, document_path
-                    );
-                    let field_paths: Vec<String> = fields
-                        .as_object()
-                        .map(|obj| obj.keys().cloned().collect())
-                        .unwrap_or_default();
-                    json!({
-                        "update": {
-                            "name": full_path,
-                            "fields": to_firestore_fields(&fields)
-                        },
-                        "updateMask": {
-                            "fieldPaths": field_paths
-                        }
-                    })
-                }
-            })
+            .map(|write| transaction_write_value(&self.service_account.project_id, write))
             .collect();
 
         let body = json!({
@@ -666,15 +648,15 @@ impl FirebaseClient {
         doc_id: &str,
     ) -> Result<Option<Value>> {
         let token = self.get_access_token().await?;
-        let url = format!(
-            "{}/{}/{}?transaction={}",
-            self.base_url(),
-            collection,
-            doc_id,
-            transaction_id
-        );
+        let url = format!("{}/{}/{}", self.base_url(), collection, doc_id);
 
-        let response = self.client.get(&url).bearer_auth(&token).send().await?;
+        let response = self
+            .client
+            .get(&url)
+            .query(&[("transaction", transaction_id)])
+            .bearer_auth(&token)
+            .send()
+            .await?;
 
         if response.status() == 404 {
             return Ok(None);
@@ -689,6 +671,136 @@ impl FirebaseClient {
 
         let doc: Value = response.json().await?;
         Ok(Some(from_firestore_document(&doc)))
+    }
+}
+fn users_from_page(result: &Value) -> (Vec<Value>, Option<String>) {
+    let documents = result["documents"]
+        .as_array()
+        .map(|documents| {
+            documents
+                .iter()
+                .map(|document| {
+                    let mut parsed = from_firestore_document(document);
+                    if let Some(id) = document["name"]
+                        .as_str()
+                        .and_then(|name| name.rsplit('/').next())
+                    {
+                        parsed["_id"] = json!(id);
+                    }
+                    parsed
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let next_page_token = result
+        .get("nextPageToken")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string);
+
+    (documents, next_page_token)
+}
+
+#[cfg(test)]
+mod user_page_tests {
+    use super::users_from_page;
+    use serde_json::json;
+
+    #[test]
+    fn returns_each_page_and_its_next_token() {
+        let first_page = json!({
+            "documents": [{
+                "name": "projects/p/databases/(default)/documents/users/100",
+                "fields": {"profile": {"mapValue": {"fields": {}}}}
+            }],
+            "nextPageToken": "next"
+        });
+        let second_page = json!({
+            "documents": [{
+                "name": "projects/p/databases/(default)/documents/users/200",
+                "fields": {"profile": {"mapValue": {"fields": {}}}}
+            }]
+        });
+
+        let (mut users, next_page_token) = users_from_page(&first_page);
+        assert_eq!(users[0]["_id"], "100");
+        assert_eq!(next_page_token.as_deref(), Some("next"));
+
+        let (next_users, next_page_token) = users_from_page(&second_page);
+        users.extend(next_users);
+        assert_eq!(users.len(), 2);
+        assert_eq!(users[1]["_id"], "200");
+        assert_eq!(next_page_token, None);
+    }
+}
+
+fn transaction_write_value(project_id: &str, write: TransactionWrite) -> Value {
+    match write {
+        TransactionWrite::Create {
+            document_path,
+            fields,
+        } => json!({
+            "update": {
+                "name": format!(
+                    "projects/{}/databases/(default)/documents/{}",
+                    project_id, document_path
+                ),
+                "fields": to_firestore_fields(&fields)
+            },
+            "currentDocument": { "exists": false }
+        }),
+        TransactionWrite::Delete { document_path } => json!({
+            "delete": format!(
+                "projects/{}/databases/(default)/documents/{}",
+                project_id, document_path
+            )
+        }),
+        TransactionWrite::Update {
+            document_path,
+            fields,
+        } => {
+            let field_paths: Vec<String> = fields
+                .as_object()
+                .map(|obj| obj.keys().cloned().collect())
+                .unwrap_or_default();
+            json!({
+                "update": {
+                    "name": format!(
+                        "projects/{}/databases/(default)/documents/{}",
+                        project_id, document_path
+                    ),
+                    "fields": to_firestore_fields(&fields)
+                },
+                "updateMask": { "fieldPaths": field_paths }
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod transaction_tests {
+    use super::{transaction_write_value, TransactionWrite};
+    use serde_json::json;
+
+    #[test]
+    fn create_write_refuses_to_replace_existing_document() {
+        let write = transaction_write_value(
+            "project",
+            TransactionWrite::Create {
+                document_path: "users/123/immersion_logs/abc".to_string(),
+                fields: json!({ "activity": { "type": "anime" } }),
+            },
+        );
+
+        assert_eq!(write["currentDocument"]["exists"], false);
+        assert_eq!(
+            write["update"]["name"],
+            "projects/project/databases/(default)/documents/users/123/immersion_logs/abc"
+        );
+        assert_eq!(
+            write["update"]["fields"]["activity"]["mapValue"]["fields"]["type"]["stringValue"],
+            "anime"
+        );
     }
 }
 

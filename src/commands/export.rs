@@ -96,13 +96,13 @@ impl ExportMediaType {
 }
 
 /// Export your immersion logs as a text file
-#[poise::command(slash_command, prefix_command)]
+#[poise::command(slash_command)]
 pub async fn export(
     ctx: Context<'_>,
     #[description = "Timeframe to export logs"] timeframe: Timeframe,
     #[description = "Filter by media type (optional)"] mediatype: Option<ExportMediaType>,
 ) -> Result<(), Error> {
-    ctx.defer().await?;
+    ctx.defer_ephemeral().await?;
 
     let user = ctx.author();
     let user_id = user.id.to_string();
@@ -199,7 +199,8 @@ pub async fn export(
                 timeframe.as_str(),
                 media_type_text
             ))
-            .attachment(attachment),
+            .attachment(attachment)
+            .ephemeral(true),
     )
     .await?;
 
