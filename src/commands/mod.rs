@@ -6,6 +6,7 @@ pub mod export;
 pub mod help;
 pub mod immersion;
 pub mod leaderboard;
+pub mod leaderboard_astra;
 pub mod log;
 pub mod novel;
 pub mod prompt;

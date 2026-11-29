@@ -65,6 +65,7 @@ fn get_commands() -> Vec<poise::Command<Data, Error>> {
         commands::ayumu_exam::profile(),
         commands::ayumu_exam::jlpt_leaderboard(),
         commands::sticky::sticky(),
+        commands::leaderboard_astra::leaderboard_astra(),
     ]
 }
 
