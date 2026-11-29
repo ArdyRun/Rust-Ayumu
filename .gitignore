@@ -9,7 +9,7 @@ firebase-key.json
 Yuyuko/
 .agent/
 
-# Deployment scripts (contain credentials)
+# Local deployment scripts; authenticate with SSH keys and trusted host keys.
 deploy_fast.sh
 askpass.sh
 deploy.py
