@@ -13,4 +13,5 @@ pub mod react;
 pub mod register;
 pub mod role_rank;
 pub mod stat;
+pub mod sticky;
 pub mod subs;

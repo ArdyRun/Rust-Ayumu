@@ -64,6 +64,7 @@ fn get_commands() -> Vec<poise::Command<Data, Error>> {
         commands::ayumu_exam::exam(),
         commands::ayumu_exam::profile(),
         commands::ayumu_exam::jlpt_leaderboard(),
+        commands::sticky::sticky(),
     ]
 }
 
@@ -206,6 +207,30 @@ async fn main() {
                         {
                             error!("Error in Ayumi handler: {:?}", e);
                         }
+                        features::moderator_notes::handle_message(
+                            ctx,
+                            new_message,
+                            data.firebase.clone(),
+                        );
+                    } else if let serenity::FullEvent::ReactionAdd { add_reaction } = event {
+                        if let Err(e) = features::bookmarks::handle_reaction_add(
+                            ctx,
+                            add_reaction,
+                            &data.firebase,
+                        )
+                        .await
+                        {
+                            error!("Error in bookmark reaction handler: {:?}", e);
+                        }
+                        if let Err(e) = features::moderator_notes::handle_reaction_add(
+                            ctx,
+                            add_reaction,
+                            &data.firebase,
+                        )
+                        .await
+                        {
+                            error!("Error in moderator note reaction handler: {:?}", e);
+                        }
                     } else if let serenity::FullEvent::InteractionCreate { interaction } = event {
                         if let serenity::Interaction::Component(component) = interaction {
                             if let Err(e) =
@@ -242,6 +267,20 @@ async fn main() {
                 // Also register globally as a fallback
                 // poise::builtins::register_globally(ctx, &framework.options().commands).await?;
 
+                let bot_id = {
+                    let current_user = ctx.cache.current_user();
+                    current_user.id
+                };
+                if let Err(error) = features::moderator_notes::restore_notes(
+                    ctx.http.clone(),
+                    firebase.clone(),
+                    bot_id,
+                )
+                .await
+                {
+                    error!("Failed to restore moderator notes: {:?}", error);
+                }
+
                 Ok(Data {
                     http_client,
                     firebase,
@@ -256,6 +295,9 @@ async fn main() {
     // Build client - note: MESSAGE_CONTENT is privileged, enable in Discord Dev Portal if needed
     let intents = serenity::GatewayIntents::GUILDS
         | serenity::GatewayIntents::GUILD_MESSAGES
+        | serenity::GatewayIntents::GUILD_MESSAGE_REACTIONS
+        | serenity::GatewayIntents::DIRECT_MESSAGES
+        | serenity::GatewayIntents::DIRECT_MESSAGE_REACTIONS
         | serenity::GatewayIntents::MESSAGE_CONTENT;
 
     let mut client = serenity::ClientBuilder::new(token, intents)
